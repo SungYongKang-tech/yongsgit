@@ -109,6 +109,18 @@ input{
   text-align: left;
   min-width: 0;
 }
+.date-field { position: relative; margin: 6px 0; }
+.date-field input { margin: 0; }
+.date-field .date-hint {
+  position: absolute; left: 11px; right: 38px; top: 50%;
+  transform: translateY(-50%); color: #64748b; pointer-events: none;
+  font-size: 15px; line-height: 1.2;
+}
+.date-field input:valid + .date-hint,
+.date-field input:focus + .date-hint { display: none; }
+.date-field input:invalid:not(:focus) { color: transparent; }
+.date-field input:invalid:not(:focus)::-webkit-datetime-edit { color: transparent; }
+.date-label { display: block; font-size: .85rem; font-weight: 700; color: #475569; }
 </style>
 </head>
 
@@ -144,7 +156,11 @@ input{
 <div id="makeupPopup" class="popup-bg">
   <div class="popup">
     <h3>레슨 미실시 날짜 & 사유 입력</h3>
-    <input type="date" id="makeupDate">
+    <label class="date-label" for="makeupDate">레슨 미실시 날짜</label>
+    <div class="date-field">
+      <input type="date" id="makeupDate" required aria-label="레슨 미실시 날짜를 선택해 주세요">
+      <span class="date-hint" aria-hidden="true">레슨 미실시 날짜를 선택해 주세요</span>
+    </div>
     <input id="makeupReason" placeholder="사유 입력">
 
     <button class="btn" onclick="createMakeupTargets()">생성</button>
@@ -182,7 +198,7 @@ input{
 
 <script type="module">
 import { db, auth } from "../firebase.js";
-import { ref, onValue, get, set } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-database.js";
+import { ref, onValue, get, set, update } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-database.js";
 import { signInAnonymously } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-auth.js";
 
 /* =========================
@@ -518,9 +534,41 @@ window.deleteGroup = async (idx)=>{
   makeupGroups.splice(idx,1);
   await saveMakeupGroups();
 };
+// 기존 데이터 구조를 유지하면서 일자 + 회원 UID로 완료 상태를 함께 저장.
+let savingCompletion = false;
+function sameMember(a, b){
+  return !!a && !!b && (normalizeStudentKey(a) || a) === (normalizeStudentKey(b) || b);
+}
+async function syncCompletion(groupDate, uid, done){
+  if(savingCompletion) return;
+  const changes = {};
+  makeupGroups.forEach((g, gi)=>{
+    if(g.date !== groupDate) return;
+    (g.names || []).forEach((n, ni)=>{
+      if(sameMember(n.uid, uid)) changes[`${PATH.makeupGroups}/${gi}/names/${ni}/done`] = done;
+    });
+  });
+  scheduleList.forEach((sc, si)=>{
+    (sc.slots || []).forEach((slot, ti)=>{
+      if(slot.groupDate === groupDate && sameMember(slot.uid, uid)){
+        changes[`${PATH.scheduleList}/${si}/slots/${ti}/done`] = done;
+      }
+    });
+  });
+  if(!Object.keys(changes).length) return;
+  savingCompletion = true;
+  try {
+    await update(ref(db), changes);
+  } catch(e){
+    console.error(e);
+    alert("보강 상태 저장에 실패했습니다. 연결 및 권한을 확인해 주세요.");
+  } finally { savingCompletion = false; }
+}
 window.completeWithoutSchedule = async (groupIndex, nameIndex)=>{
-  makeupGroups[groupIndex].names[nameIndex].done = !makeupGroups[groupIndex].names[nameIndex].done;
-  await saveMakeupGroups();
+  const group = makeupGroups[groupIndex];
+  const target = group?.names?.[nameIndex];
+  if(!target) return;
+  await syncCompletion(group.date, target.uid, !target.done);
 };
 
 window.openChangeTargetPopup = async (groupIndex, nameIndex)=>{
@@ -636,19 +684,10 @@ function renderScheduleTable(idx){
 }
 
 window.markDoneSchedule = async (sIdx, slotIdx)=>{
-  const slot = scheduleList[sIdx].slots[slotIdx];
-  if(!slot.uid) return alert("먼저 이름을 배정하세요.");
-
-  slot.done = true;
-
-  makeupGroups.forEach(g=>{
-    if(g.date === slot.groupDate){
-      g.names.forEach(n=>{ if(n.uid===slot.uid) n.done=true; });
-    }
-  });
-
-  await saveMakeupGroups();
-  await saveScheduleList();
+  const slot = scheduleList[sIdx]?.slots?.[slotIdx];
+  if(!slot?.uid) return alert("먼저 이름을 배정하세요.");
+  if(slot.done && !confirm("보강완료를 취소하시겠습니까?")) return;
+  await syncCompletion(slot.groupDate, slot.uid, !slot.done);
 };
 
 window.openAssignPopupSchedule = (sIdx, slotIdx)=>{
