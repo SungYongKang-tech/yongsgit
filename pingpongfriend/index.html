@@ -299,6 +299,7 @@ main{max-width:960px;margin:0 auto;padding:10px 8px 50px}
       <div class="adminActions">
         <button id="addPlayerBtn" class="btn primary">추가</button>
         <button id="deleteSelectedPlayerBtn" class="btn danger">선택삭제</button>
+        <button id="renameTeamBtn" class="btn gold" style="color:#111">팀명 변경</button>
         <button id="closeAdminBtn" class="btn">닫기</button>
       </div>
       <div id="playerList" class="playerList teamRosterGrid"></div>
@@ -313,6 +314,15 @@ main{max-width:960px;margin:0 auto;padding:10px 8px 50px}
   </section>
 </main>
 
+<div id="renameTeamModal" class="modalBackdrop" aria-hidden="true">
+  <div class="modalCard" role="dialog" aria-modal="true" aria-labelledby="renameTeamTitle">
+    <div class="modalHeader"><h2 id="renameTeamTitle">팀명 변경</h2><button id="closeRenameTeam" class="modalClose">×</button></div>
+    <label for="oldTeamName">기존 팀명</label><select id="oldTeamName"></select>
+    <label for="newTeamName" style="display:block;margin-top:10px">새로운 팀명</label><input id="newTeamName" placeholder="새 팀명 입력" />
+    <p class="helper" style="margin-top:10px">소속 선수 및 기존 경기기록에도 변경된 팀명이 적용됩니다.</p>
+    <div class="createActions"><button id="cancelRenameTeam" class="btn">취소</button><button id="saveRenameTeam" class="btn primary">변경 저장</button></div>
+  </div>
+</div>
 <div id="createEventModal" class="modalBackdrop" aria-hidden="true">
   <div class="modalCard" role="dialog" aria-modal="true" aria-labelledby="createEventTitle">
     <div class="modalHeader">
@@ -738,7 +748,11 @@ async function saveReturnedLiveResult(){
   const winnerSide=state.winnerSide==="B"?"B":"A";
   const winners=winnerSide==="A"?sideA:sideB;
   const losers=winnerSide==="A"?sideB:sideA;
-  const teamByName=state.teamByName||{};
+  const teamByName={...(state.teamByName||{})};
+  const membersSnapshot=await get(ref(db,`friendlies/${eventId}/members`));
+  for(const member of Object.values(membersSnapshot.val()||{})){
+    if(member && [...winners,...losers].includes(member.name)) teamByName[member.name]=member.team||"";
+  }
   const createdAt=Number(state.endedAt||state.completedAt||Date.now());
   const resultRecord={
     type:"double",mode:"double",
@@ -861,6 +875,51 @@ async function openAdmin(){
   if(!isAdmin&&!(await verifyPassword("adminPassword","관리자 비밀번호를 입력하세요."))) return;
   isAdmin=true; updateTeamSelect(); renderPlayerList(); showPanel("adminPanel");
 }
+let renameEventId="";
+function closeRenameTeam(){
+  $("renameTeamModal").classList.remove("open");
+  $("renameTeamModal").setAttribute("aria-hidden","true");
+}
+function openRenameTeam(){
+  if(!isAdmin||!isEditable()) return;
+  const teams=eventTeams(); if(!teams.length) return alert("등록된 팀이 없습니다.");
+  renameEventId=currentEventId;
+  $("oldTeamName").innerHTML=teams.map(t=>`<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join("");
+  if(teams.includes($("playerTeam").value)) $("oldTeamName").value=$("playerTeam").value;
+  $("newTeamName").value=$("oldTeamName").value;
+  $("renameTeamModal").classList.add("open"); $("renameTeamModal").setAttribute("aria-hidden","false");
+  $("newTeamName").focus(); $("newTeamName").select();
+}
+async function renameTeam(){
+  if(!isAdmin||!isEditable()||renameEventId!==currentEventId) return closeRenameTeam();
+  const id=renameEventId, oldName=$("oldTeamName").value, newName=$("newTeamName").value.trim();
+  if(!newName||newName==="__ADD_TEAM__") return alert("올바른 팀명을 입력하세요.");
+  if(oldName===newName) return closeRenameTeam();
+  if(eventTeams().includes(newName)) return alert("이미 등록된 팀명입니다.");
+  if(!confirm(`${oldName} → ${newName} 팀명을 변경할까요?`)) return;
+  const btn=$("saveRenameTeam"); btn.disabled=true;
+  try{
+    const result=await runTransaction(ref(db,`friendlies/${id}`),event=>{
+      const meta=event?.meta;
+      if(!meta||meta.locked===true||meta.status==="finalized"||!Array.isArray(meta.teams)||!meta.teams.includes(oldName)||meta.teams.includes(newName)) return;
+      const replace=t=>t===oldName?newName:t;
+      meta.teams=meta.teams.map(replace);
+      const [y,m,d]=String(meta.date||localDateKey()).split("-").map(Number);
+      meta.displayTitle=`${String(y).slice(-2)}.${m}.${d} ${meta.teams.join(" vs ")}`;
+      for(const p of Object.values(event.members||{})) if(p?.team===oldName) p.team=newName;
+      for(const match of Object.values(event.matches||{})){
+        if(!match) continue;
+        for(const key of ["winnerTeams","loserTeams"]) if(Array.isArray(match[key])) match[key]=match[key].map(replace);
+        if(match.teamByName) for(const name of Object.keys(match.teamByName)) match.teamByName[name]=replace(match.teamByName[name]);
+      }
+      return event;
+    },{applyLocally:false});
+    if(!result.committed) return alert("팀 정보가 변경되었거나 최종 저장되었습니다. 다시 확인하세요.");
+    closeRenameTeam(); showNotice("팀명이 변경되었습니다");
+  }catch(error){console.error(error);alert("팀명 변경 실패: "+(error?.message||error));}
+  finally{btn.disabled=false;}
+}
+
 async function addTeamDuringMatch(){
   if(!isEditable()) return null;
 
@@ -989,6 +1048,13 @@ $("closeAdminBtn").addEventListener("click",()=>showPanel("mainPanel"));
 $("playerTeam").addEventListener("change",async event=>{
   if(event.target.value==="__ADD_TEAM__") await addTeamDuringMatch();
 });
+$("renameTeamBtn").addEventListener("click",openRenameTeam);
+$("closeRenameTeam").addEventListener("click",closeRenameTeam);
+$("cancelRenameTeam").addEventListener("click",closeRenameTeam);
+$("saveRenameTeam").addEventListener("click",renameTeam);
+$("oldTeamName").addEventListener("change",()=>{$("newTeamName").value=$("oldTeamName").value;});
+$("renameTeamModal").addEventListener("click",e=>{if(e.target===$("renameTeamModal")) closeRenameTeam();});
+document.addEventListener("keydown",e=>{if(e.key==="Escape") closeRenameTeam();});
 $("addPlayerBtn").addEventListener("click",addPlayer);
 $("deleteSelectedPlayerBtn").addEventListener("click",deleteSelectedPlayer);
 $("resetMatchesBtn").addEventListener("click",resetMatches);
