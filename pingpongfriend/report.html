@@ -53,6 +53,7 @@ main{max-width:760px;margin:0 auto;padding:12px 10px 60px}
   <div id="awardGrid" class="awardGrid"></div>
   <div class="sectionTitle"><span>🏆 개인별 순위</span><small id="rankCount">0명</small></div>
   <div id="rankingWrap"></div>
+  <p class="teamNote">개인 성적은 단식 1승·1패, 복식 0.5승·0.5패로 환산합니다. 경기수는 실제 출전 횟수이며, 3경기 이상부터 순위에 반영합니다.</p>
   <div class="sectionTitle"><span>📝 경기 결과</span><small id="matchCount">0경기</small></div>
   <div id="matchList" class="matchList"></div>
 </main>
@@ -142,16 +143,17 @@ function buildStats(){
   Object.values(matches||{}).forEach(m=>{
     const {winners,losers}=getNames(m);
     const isDouble=(m.mode||m.type)==="double";
+    const credit=isDouble?0.5:1; // 개인 성적만 환산, 실제 출전 횟수는 유지
     [...winners,...losers].forEach(ensure);
     winners.forEach(name=>{
-      const row=ensure(name); row.total++; row.win++; if(isDouble)row.doubleWin++;else row.singleWin++;
+      const row=ensure(name); row.total++; row.win+=credit; if(isDouble)row.doubleWin++;else row.singleWin++;
       const winnerBu=Number(info[name]?.bu??row.bu);
       const gaps=losers.map(loser=>winnerBu-Number(info[loser]?.bu??ensure(loser).bu)).filter(gap=>gap>0);
       if(gaps.length){row.giantWin++;row.giantMaxGap=Math.max(row.giantMaxGap,...gaps)}
     });
-    losers.forEach(name=>{const row=ensure(name);row.total++;row.lose++});
+    losers.forEach(name=>{const row=ensure(name);row.total++;row.lose+=credit});
   });
-  return Object.values(stats).map(p=>({...p,rate:p.total?p.win/p.total*100:0})).filter(p=>p.total>0)
+  return Object.values(stats).map(p=>({...p,rate:(p.win+p.lose)?p.win/(p.win+p.lose)*100:0})).filter(p=>p.total>0)
     .sort((a,b)=>b.rate-a.rate||b.win-a.win||b.total-a.total||a.bu-b.bu||a.name.localeCompare(b.name,"ko"));
 }
 function renderEventHero(){
@@ -168,9 +170,9 @@ function renderSummary(arr,official){
   $("summary").innerHTML=`<div class="statCard"><span>총 경기</span><strong>${totalMatches}</strong>경기</div>
     <div class="statCard"><span>참여 선수</span><strong>${arr.length}</strong>명</div>
     <div class="statCard"><span>개인 순위 1위</span>${top?`<strong>${escapeHtml(top.name)}</strong> ${formatRate(top.rate)}`:"<strong>-</strong> 3경기 이상 없음"}</div>
-    <div class="statCard"><span>다승 1위</span>${topWin?`<strong>${escapeHtml(topWin.name)}</strong> ${topWin.win}승`:"-"}</div>
+    <div class="statCard"><span>환산 다승 1위</span>${topWin?`<strong>${escapeHtml(topWin.name)}</strong> ${topWin.win}승`:"-"}</div>
     <div class="statCard"><span>최다 경기</span>${mostPlayed?`<strong>${escapeHtml(mostPlayed.name)}</strong> ${mostPlayed.total}경기`:"-"}</div>
-    <div class="statCard"><span>최다 패</span>${mostLose?`<strong>${escapeHtml(mostLose.name)}</strong> ${mostLose.lose}패`:"-"}</div>`;
+    <div class="statCard"><span>환산 최다 패</span>${mostLose?`<strong>${escapeHtml(mostLose.name)}</strong> ${mostLose.lose}패`:"-"}</div>`;
 }
 function renderTeamStats(){
   const {rows,includedMatches,excludedMatches}=buildTeamStats(); $("teamCount").textContent=`${rows.length}팀`;
@@ -221,23 +223,23 @@ function renderAwards(arr,official){
   if(teamRows.length){const team=teamRows[0];cards.push(awardCard("🏆","단체전 우승팀",team.name,`${formatRate(team.rate)} · ${formatCredit(team.win)}승 ${formatCredit(team.lose)}패`,"champion"))}
 
   const officialPool=official.length?official:arr;
-  const maxWin=Math.max(1,...arr.map(p=>p.win)); const maxTotal=Math.max(1,...arr.map(p=>p.total));
+  const maxWin=Math.max(0.5,...arr.map(p=>p.win)); const maxTotal=Math.max(1,...arr.map(p=>p.total));
   const mvp=pickTied(officialPool,"MVP",usedPlayers,p=>p.rate*.5+(p.win/maxWin*100)*.3+(p.total/maxTotal*100)*.2,p=>p.win);
-  if(mvp){usedPlayers.add(mvp.name);cards.push(awardCard("👑","MVP",`${mvp.name}(${mvp.bu})`,`${mvp.win}승 ${mvp.lose}패 · 승률 ${formatRate(mvp.rate)} · 종합 활약 최고`,"mvp"))}
+  if(mvp){usedPlayers.add(mvp.name);cards.push(awardCard("👑","MVP",`${mvp.name}(${mvp.bu})`,`${mvp.win}승 ${mvp.lose}패 · 승률 ${formatRate(mvp.rate)} · 환산 종합 활약 최고`,"mvp"))}
 
   const topWin=pickTied(arr,"다승왕",usedPlayers,p=>p.win,p=>p.rate);
-  if(topWin){usedPlayers.add(topWin.name);cards.push(awardCard("🔥","다승왕",`${topWin.name}(${topWin.bu})`,`${topWin.win}승 · 가장 많은 승리`))}
+  if(topWin){usedPlayers.add(topWin.name);cards.push(awardCard("🔥","다승왕",`${topWin.name}(${topWin.bu})`,`${topWin.win}승 · 환산 최다승`))}
 
   const topRate=pickTied(officialPool,"승률왕",usedPlayers,p=>p.rate,p=>p.win);
-  if(topRate){usedPlayers.add(topRate.name);cards.push(awardCard("🎯","승률왕",`${topRate.name}(${topRate.bu})`,`${formatRate(topRate.rate)} · ${topRate.total}경기 이상 성적 기준`))}
+  if(topRate){usedPlayers.add(topRate.name);cards.push(awardCard("🎯","승률왕",`${topRate.name}(${topRate.bu})`,`${formatRate(topRate.rate)} · ${topRate.total}경기 출전 · 환산 승률`))}
 
-  const iron=pickTied(arr,"철인상",usedPlayers,p=>p.total,p=>p.win);
+  const iron=pickTied(arr,"철인상",usedPlayers,p=>p.total,p=>p.singleWin+p.doubleWin);
   if(iron){usedPlayers.add(iron.name);cards.push(awardCard("💪","철인상",`${iron.name}(${iron.bu})`,`${iron.total}경기 출전 · 최다 경기`))}
 
-  const singlePool=arr.filter(p=>p.singleWin>0); const singleKing=pickTied(singlePool,"단식왕",usedPlayers,p=>p.singleWin,p=>p.win);
+  const singlePool=arr.filter(p=>p.singleWin>0); const singleKing=pickTied(singlePool,"단식왕",usedPlayers,p=>p.singleWin,p=>p.singleWin+p.doubleWin);
   if(singleKing){usedPlayers.add(singleKing.name);cards.push(awardCard("⚔️","단식왕",`${singleKing.name}(${singleKing.bu})`,`${singleKing.singleWin}승 · 단식 최다승`))}
 
-  const doublePool=arr.filter(p=>p.doubleWin>0); const doubleKing=pickTied(doublePool,"복식왕",usedPlayers,p=>p.doubleWin,p=>p.win);
+  const doublePool=arr.filter(p=>p.doubleWin>0); const doubleKing=pickTied(doublePool,"복식왕",usedPlayers,p=>p.doubleWin,p=>p.singleWin+p.doubleWin);
   if(doubleKing){usedPlayers.add(doubleKing.name);cards.push(awardCard("🤝","복식왕",`${doubleKing.name}(${doubleKing.bu})`,`${doubleKing.doubleWin}승 · 복식 최다승`))}
 
   const giantPool=arr.filter(p=>p.giantWin>0); const giant=pickTied(giantPool,"자이언트 킬러",usedPlayers,p=>p.giantWin,p=>p.giantMaxGap);
@@ -254,7 +256,7 @@ function renderRanking(official,waiting){
   const rows=official.map((p,i)=>{const rankClass=i===0?"rank1":i===1?"rank2":i===2?"rank3":"";const badge=i===0?"🥇":i===1?"🥈":i===2?"🥉":String(i+1);
     return `<tr class="officialRank ${rankClass}"><td class="rankCell"><span class="rankBadge">${badge}</span></td><td class="nameCell"><span class="nameText">${escapeHtml(p.name)}(${p.bu})</span>${p.team?`<span class="teamText">${escapeHtml(p.team)}</span>`:""}</td><td>${p.total}</td><td><span class="win">${p.win}</span>/<span class="lose">${p.lose}</span></td><td class="rateCell">${formatRate(p.rate)}</td></tr>`}).join("");
   const waitingRows=waiting.map(p=>`<tr><td>-</td><td class="nameCell"><span class="nameText">${escapeHtml(p.name)}(${p.bu})</span>${p.team?`<span class="teamText">${escapeHtml(p.team)}</span>`:""}</td><td>${p.total}</td><td><span class="win">${p.win}</span>/<span class="lose">${p.lose}</span></td><td class="rateCell">${formatRate(p.rate)}</td></tr>`).join("");
-  $("rankingWrap").innerHTML=`<div class="tableWrap"><table><thead><tr><th>순위</th><th>이름</th><th>경기</th><th>승/패</th><th>승률</th></tr></thead><tbody>${rows}${waiting.length?`<tr><td colspan="5" style="background:#bfdbfe;color:#1e3a8a;font-weight:900;text-align:center">순위 제외 (3경기 미만)</td></tr>${waitingRows}`:""}</tbody></table></div>`;
+  $("rankingWrap").innerHTML=`<div class="tableWrap"><table><thead><tr><th>순위</th><th>이름</th><th>경기</th><th>환산 승/패</th><th>승률</th></tr></thead><tbody>${rows}${waiting.length?`<tr><td colspan="5" style="background:#bfdbfe;color:#1e3a8a;font-weight:900;text-align:center">순위 제외 (3경기 미만)</td></tr>${waitingRows}`:""}</tbody></table></div>`;
 }
 function renderMatches(){
   const arr=Object.entries(matches||{}).map(([id,m])=>({id,...m})).sort((a,b)=>Number(b.createdAt||0)-Number(a.createdAt||0)); $("matchCount").textContent=`${arr.length}경기`;
