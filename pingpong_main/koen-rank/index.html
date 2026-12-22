@@ -435,9 +435,14 @@ async function saveEloForSingleMatch(matchId, match){
   // 오래된 matches/eloLogs 삭제 여부와 무관하게 이전 수치에서 +1 합니다.
   const gamesA = Number(a.games || 0);
   const gamesB = Number(b.games || 0);
+  // 시즌 경기 수(games)와 K값용 평생 단식 경험(kGames)을 분리합니다.
+  const kGamesA = Number(a.kGames ?? gamesA);
+  const kGamesB = Number(b.kGames ?? gamesB);
+  if(![kGamesA,kGamesB].every(v => Number.isInteger(v) && v >= 0) ||
+     kGamesA < gamesA || kGamesB < gamesB) throw new Error("ELO 누적 경험 정보가 올바르지 않습니다.");
   const scoreA = match.winnerSide === "A" ? 1 : 0;
   const gap = Math.abs(Number(levelA) - Number(levelB));
-  const k = Math.min(getK(gamesA, gap), getK(gamesB, gap));
+  const k = Math.min(getK(kGamesA, gap), getK(kGamesB, gap));
   const changeA = Math.round(k * (scoreA - expectedScore(calcA, calcB)));
   const changeB = -changeA;
   const afterA = beforeA + changeA;
@@ -448,12 +453,12 @@ async function saveEloForSingleMatch(matchId, match){
   const writes = {};
   writes[`matches/${matchId}`] = match;
   writes[`eloRatings/${pA}`] = {
-    name:pA, elo:afterA, games:gamesA+1,
+    name:pA, elo:afterA, games:gamesA+1, kGames:kGamesA+1,
     wins:Number(a.wins || 0) + (scoreA === 1 ? 1 : 0),
     losses:Number(a.losses || 0) + (scoreA === 0 ? 1 : 0), updatedAt:now
   };
   writes[`eloRatings/${pB}`] = {
-    name:pB, elo:afterB, games:gamesB+1,
+    name:pB, elo:afterB, games:gamesB+1, kGames:kGamesB+1,
     wins:Number(b.wins || 0) + (scoreA === 0 ? 1 : 0),
     losses:Number(b.losses || 0) + (scoreA === 1 ? 1 : 0), updatedAt:now
   };
@@ -486,7 +491,7 @@ async function safelyDeleteMatch(id){
   }
 
   const logSnap = await get(ref(db, `eloLogs/${id}`));
-  if(!logSnap.exists()) throw new Error("이 경기의 ELO 로그가 없어 안전한 복구가 불가능합니다.");
+  if(!logSnap.exists()) throw new Error("이 경기의 ELO 로그가 없거나 지난 시즌 경기이므로 안전하게 삭제할 수 없습니다.");
   const log = logSnap.val();
   const pA = match.namesA?.[0];
   const pB = match.namesB?.[0];
@@ -514,11 +519,11 @@ async function safelyDeleteMatch(id){
     throw new Error("현재 ELO와 경기 종료 점수가 달라 삭제를 중단합니다.");
   }
   const winA = log.winner === pA;
-  const nextA = {name:pA,elo:Number(log.beforeA),games:Number(a.games)-1,
+  const nextA = {name:pA,elo:Number(log.beforeA),games:Number(a.games)-1,kGames:Number(a.kGames ?? a.games)-1,
     wins:Number(a.wins)-(winA?1:0),losses:Number(a.losses)-(winA?0:1),updatedAt:Date.now()};
-  const nextB = {name:pB,elo:Number(log.beforeB),games:Number(b.games)-1,
+  const nextB = {name:pB,elo:Number(log.beforeB),games:Number(b.games)-1,kGames:Number(b.kGames ?? b.games)-1,
     wins:Number(b.wins)-(winA?0:1),losses:Number(b.losses)-(winA?1:0),updatedAt:Date.now()};
-  if([nextA,nextB].some(x=>[x.games,x.wins,x.losses,x.elo].some(v=>!Number.isFinite(v)||v<0))){
+  if([nextA,nextB].some(x=>[x.games,x.wins,x.losses,x.elo,x.kGames].some(v=>!Number.isFinite(v)||v<0) || x.kGames < x.games)){
     throw new Error("기존 ELO 누적 자료가 일치하지 않아 삭제를 중단합니다.");
   }
   await update(ref(db), {

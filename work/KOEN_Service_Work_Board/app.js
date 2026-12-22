@@ -1,6 +1,6 @@
 import { db } from "./firebase.js";
 import {
-  ref, onValue, update, get, set, serverTimestamp
+  ref, onValue, update, get, set, serverTimestamp, runTransaction
 } from "https://www.gstatic.com/firebasejs/9.22.2/firebase-database.js";
 
 const $ = (id) => document.getElementById(id);
@@ -15,11 +15,14 @@ const wday = ["일","월","화","수","목","금","토"];
 function isoFromDate(d){
   return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`;
 }
-function isoToday(){ return isoFromDate(new Date()); }
-function isoYesterday(){
-  const d = new Date(); d.setDate(d.getDate()-1);
-  return isoFromDate(d);
+const kstDateFormat = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Seoul", year:"numeric", month:"2-digit", day:"2-digit"
+});
+function isoToday(){
+  const parts = Object.fromEntries(kstDateFormat.formatToParts(new Date()).map(p=>[p.type,p.value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
 }
+function isoYesterday(){ return isoMinusDays(isoToday(), 1); }
 function prettyK(iso){
   const [Y,M,D] = iso.split("-").map(Number);
   const dt = new Date(Y, M-1, D);
@@ -58,11 +61,11 @@ function markEditing(areaId, patch){
   const cur = EDIT_STATE.get(areaId) || { dirty:false, lastEdit:0, composing:false };
   EDIT_STATE.set(areaId, { ...cur, ...patch });
 }
-function isEditingNow(areaId, ms=1500){
+function isEditingNow(areaId){
   const s = EDIT_STATE.get(areaId);
   if(!s) return false;
   if(s.composing) return true;
-  return s.dirty && (Date.now() - s.lastEdit < ms);
+  return s.dirty;
 }
 
 /* ==========================
@@ -160,6 +163,7 @@ function enhanceTextareaToRich(id){
   });
   box.addEventListener("compositionend", ()=>{
     markEditing(ta.id, { composing:false, dirty:true, lastEdit: Date.now() });
+    syncRichToTextarea(ta);
   });
 
   box.addEventListener("input", ()=>{
@@ -222,12 +226,56 @@ const pathELEC = (iso)=>`daily/ELEC/${iso}`;
    Auto-save (debounce)
 ========================== */
 const timers = new Map();
+let editRevision = 0;
 function setSaving(elStatus){ elStatus.textContent = "저장 중…"; }
 function scheduleSave(key, fn){
-  if (timers.has(key)) clearTimeout(timers.get(key));
-  // ✅ 너무 잦은 저장으로 onValue 반응이 튀는 걸 완화 (1.2s)
-  timers.set(key, setTimeout(fn, 1200));
+  const old = timers.get(key);
+  if (old) clearTimeout(old.timer);
+  const job = { run:fn, timer:null };
+  job.timer = setTimeout(()=>{
+    if (timers.get(key) !== job) return;
+    timers.delete(key);
+    job.run();
+  }, 1200);
+  timers.set(key, job);
 }
+function flushPendingSaves(){
+  const jobs = [...timers.values()];
+  timers.clear();
+  return Promise.all(jobs.map(job=>{
+    clearTimeout(job.timer);
+    return job.run();
+  }));
+}
+function saveField(areaId, which, field, pathFn, statusEl, value, extra={}){
+  const iso = which === "Y" ? ISO_YDAY : ISO_TODAY;
+  const path = pathFn(iso);
+  const revision = ++editRevision;
+  markEditing(areaId, {dirty:true, lastEdit:Date.now(), revision});
+  setSaving(statusEl);
+  scheduleSave(`${path}:${field}`, async ()=>{
+    try{
+      await update(ref(db, path), {
+        [field]:value, ...extra, updatedAt:serverTimestamp()
+      });
+      if (EDIT_STATE.get(areaId)?.revision === revision){
+        markEditing(areaId, {dirty:false});
+        statusEl.textContent = "저장 완료";
+      }
+      return true;
+    }catch(e){
+      console.error("작업사항 저장 실패", path, field, e);
+      if (EDIT_STATE.get(areaId)?.revision === revision){
+        statusEl.textContent = "저장 실패 - 다시 입력해 주세요";
+      }
+      return false;
+    }
+  });
+}
+document.addEventListener("visibilitychange", ()=>{
+  if (document.visibilityState === "hidden") flushPendingSaves();
+});
+window.addEventListener("pagehide", ()=>{ flushPendingSaves(); });
 
 /* ==========================
    Auto height (textarea + rtBox)
@@ -255,7 +303,7 @@ let ISO_TODAY = isoToday();
 let ISO_YDAY  = isoYesterday();
 
 function refreshDateUI(){
-  $("clockLabel").textContent = new Date().toLocaleString("ko-KR");
+  $("clockLabel").textContent = new Date().toLocaleString("ko-KR", {timeZone:"Asia/Seoul"});
   $("todayLabel").textContent = `오늘: ${prettyK(ISO_TODAY)}`;
   $("ydayLabel").textContent  = `어제: ${prettyK(ISO_YDAY)}`;
 
@@ -317,28 +365,15 @@ function bindIBS(){
     });
     ta.addEventListener("compositionend", ()=>{
       markEditing(areaId, { composing:false, dirty:true, lastEdit: Date.now() });
+      ta.dispatchEvent(new Event("input", {bubbles:true}));
     });
 
     ta.addEventListener("input", ()=>{
       markEditing(areaId, { dirty:true, lastEdit: Date.now() });
 
       autoSize(ta);
-      setSaving(statusEl);
-      const iso = which === "Y" ? ISO_YDAY : ISO_TODAY;
-      const key = `IBS:${which}:${field}:${areaId}`;
-
-      scheduleSave(key, async ()=>{
-        // ✅ 조합 중이면 저장을 한 박자 미룸 (다음 input에서 저장됨)
-        if (isEditingNow(areaId) && (EDIT_STATE.get(areaId)?.composing)) return;
-
-        await update(ref(db, pathIBS(iso)), {
-          [field]: ta.value,
-          updatedAt: serverTimestamp()
-        });
-
-        // ✅ 저장 완료 → dirty 해제 (이제 onValue 덮어쓰기 허용)
-        markEditing(areaId, { dirty:false });
-      });
+      if (EDIT_STATE.get(areaId)?.composing) return;
+      saveField(areaId, which, field, pathIBS, statusEl, ta.value);
     });
   };
 
@@ -366,61 +401,105 @@ function isoMinusDays(iso, days){
   return isoFromDate(d);
 }
 
-async function findLatestTomorrowWorkBeforeToday(pathFn, maxLookbackDays = 14){
+// HTML 편집기의 <br>, &nbsp; 등 빈 표시도 실제 빈 칸으로 판정.
+function hasWork(value){
+  return htmlToText(typeof value === "string" ? value : "")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "").trim().length > 0;
+}
+function canCarryOver(record){
+  if (record.todayWorkManual === true) return false;
+  if (!hasWork(record.todayWork)) return true;
+  // 새 방식으로 자동 이월해 둔 내용이 그대로인 경우만 갱신.
+  return typeof record.carriedValue === "string" &&
+    record.todayWork === record.carriedValue;
+}
+async function findLatestTomorrowWorkBeforeToday(pathFn, targetIso, maxLookbackDays = 21){
   for (let i = 1; i <= maxLookbackDays; i++){
-    const iso = isoMinusDays(ISO_TODAY, i);
-    try{
-      const snap = await get(ref(db, pathFn(iso)));
-      const v = snap.val() || {};
-      const plan = (v.tomorrowWork || "").trim();
-      if (plan) return { fromIso: iso, plan };
-    }catch(e){}
+    const iso = isoMinusDays(targetIso, i);
+    const snap = await get(ref(db, pathFn(iso)));
+    const v = snap.val() || {};
+    if (hasWork(v.tomorrowWork)) return {fromIso:iso, plan:v.tomorrowWork};
   }
   return null;
 }
+let bindingGeneration = 0;
+const activeCarry = new Map();
+function queueCarryOver(areaTodayId, pathFn, statusTodayEl, targetIso, generation){
+  // 과거 기록은 열람/수정하되 자동 이월로 재작성하지 않음.
+  // 실제 오늘과 미래 조회일에는 자동 이월 가능.
+  if (targetIso < isoToday()) return Promise.resolve();
+  const key = pathFn(targetIso);
+  const prior = activeCarry.get(key) || Promise.resolve();
+  const task = prior.catch(()=>{}).then(async ()=>{
+    if (generation !== bindingGeneration || targetIso !== ISO_TODAY ||
+        isEditingNow(areaTodayId)) return;
+    try{
+      const todayRef = ref(db, key);
+      const initial = (await get(todayRef)).val() || {};
+      if (!canCarryOver(initial)) return;
+      // 미래 일자는 바로 전날 계획만 반영해 오래된 계획이 여러 미래 일자로
+      // 미리 복제되는 것을 방지. 실제 오늘은 기존 21일 연휴 탐색 유지.
+      const maxLookback = targetIso > isoToday() ? 1 : 21;
+      const found = await findLatestTomorrowWorkBeforeToday(pathFn, targetIso, maxLookback);
+      if (!found || generation !== bindingGeneration || targetIso !== ISO_TODAY ||
+          isEditingNow(areaTodayId)) return;
 
-async function ensureCarryOver(areaTodayId, todayPathFn, statusTodayEl){
-  if (isHistoryMode) return;
-
-  const todayRef = ref(db, todayPathFn(ISO_TODAY));
-  const todaySnap = await get(todayRef);
-  const todayVal = todaySnap.val() || {};
-
-  const todayAlready = (todayVal.todayWork || "").trim();
-  if (todayAlready) return;
-
-  if ((todayVal.carriedFrom || "").trim()) return;
-
-  const found = await findLatestTomorrowWorkBeforeToday(todayPathFn, 21);
-  if (!found) return;
-
-  safeSetFieldValue(areaTodayId, found.plan);
-  statusTodayEl.textContent = `자동 반영(${prettyK(found.fromIso)} 내일작업 → 오늘 작업)…`;
-
-  await update(todayRef, {
-    todayWork: found.plan,
-    carriedFrom: found.fromIso,
-    updatedAt: serverTimestamp()
+      // 서버의 최신 값을 재확인하여 다른 사용자의 직접 입력은 덮어쓰지 않음.
+      const result = await runTransaction(todayRef, current=>{
+        const v = current || {};
+        if (generation === bindingGeneration && targetIso === ISO_TODAY &&
+            isEditingNow(areaTodayId)) return;
+        if (!canCarryOver(v)) return;
+        if (v.todayWork === found.plan && v.carriedFrom === found.fromIso &&
+            v.carriedValue === found.plan) return;
+        return {
+          ...v, todayWork:found.plan, carriedFrom:found.fromIso,
+          carriedValue:found.plan, updatedAt:serverTimestamp()
+        };
+      }, {applyLocally:false});
+      if (result.committed && generation === bindingGeneration &&
+          targetIso === ISO_TODAY && !isEditingNow(areaTodayId)){
+        statusTodayEl.textContent = `자동 반영 (${prettyK(found.fromIso)} 계획)`;
+      }
+    }catch(e){
+      console.error("작업사항 자동 이월 실패", key, e);
+      if (generation === bindingGeneration && targetIso === ISO_TODAY){
+        statusTodayEl.textContent = "자동 이월 확인 실패 - 새로고침해 주세요";
+      }
+    }
   });
+  activeCarry.set(key, task);
+  task.finally(()=>{ if (activeCarry.get(key) === task) activeCarry.delete(key); });
+  return task;
 }
 
 function bindTwoField(kind, yTodayId, yTomorrowId, tTodayId, tTomorrowId, yStatusId, tStatusId, pathFn){
+  const targetIso = ISO_TODAY;
+  const generation = bindingGeneration;
   const yRef = ref(db, pathFn(ISO_YDAY));
-  const tRef = ref(db, pathFn(ISO_TODAY));
+  const tRef = ref(db, pathFn(targetIso));
 
   const yStatusEl = $(yStatusId);
   const tStatusEl = $(tStatusId);
 
+  let previousPlan;
   const uY = onValue(yRef, (snap)=>{
+    if (generation !== bindingGeneration) return;
     const v = snap.val() || {};
     safeSetFieldValue(yTodayId,    v.todayWork || "");
     safeSetFieldValue(yTomorrowId, v.tomorrowWork || "");
     const ts = v.updatedAt || null;
     yStatusEl.textContent = ts ? `불러옴 (${new Date(ts).toLocaleString("ko-KR")})` : "불러옴";
     autoSizeAll();
+    // 전날 계획이 바뀌면 아직 직접 수정하지 않은 자동 이월 내용도 갱신.
+    if (previousPlan !== (v.tomorrowWork || "")){
+      previousPlan = v.tomorrowWork || "";
+      queueCarryOver(tTodayId, pathFn, tStatusEl, targetIso, generation);
+    }
   });
 
   const uT = onValue(tRef, (snap)=>{
+    if (generation !== bindingGeneration) return;
     const v = snap.val() || {};
     safeSetFieldValue(tTodayId,    v.todayWork || "");
     safeSetFieldValue(tTomorrowId, v.tomorrowWork || "");
@@ -443,26 +522,19 @@ function bindTwoField(kind, yTodayId, yTomorrowId, tTodayId, tTomorrowId, yStatu
     });
     ta.addEventListener("compositionend", ()=>{
       markEditing(areaId, { composing:false, dirty:true, lastEdit: Date.now() });
+      ta.dispatchEvent(new Event("input", {bubbles:true}));
     });
 
     ta.addEventListener("input", ()=>{
       markEditing(areaId, { dirty:true, lastEdit: Date.now() });
 
       autoSize(ta);
-      setSaving(statusEl);
-      const iso = which === "Y" ? ISO_YDAY : ISO_TODAY;
-      const key = `${kind}:${which}:${field}:${areaId}`;
-
-      scheduleSave(key, async ()=>{
-        if (isEditingNow(areaId) && (EDIT_STATE.get(areaId)?.composing)) return;
-
-        await update(ref(db, pathFn(iso)), {
-          [field]: ta.value,
-          updatedAt: serverTimestamp()
-        });
-
-        markEditing(areaId, { dirty:false });
-      });
+      if (EDIT_STATE.get(areaId)?.composing) return;
+      // 직접 작성(또는 삭제)한 오늘 작업은 자동 이월로 덮어쓰지 않음.
+      const extra = field === "todayWork"
+        ? {todayWorkManual:true, carriedValue:null, carriedFrom:null}
+        : {};
+      saveField(areaId, which, field, pathFn, statusEl, ta.value, extra);
     });
   };
 
@@ -474,7 +546,7 @@ function bindTwoField(kind, yTodayId, yTomorrowId, tTodayId, tTomorrowId, yStatu
   unsubscribers.push(uY, uT);
 }
 
-async function bindMECH(){
+function bindMECH(){
   bindTwoField(
     "MECH",
     "mechY_today","mechY_tomorrow",
@@ -482,10 +554,9 @@ async function bindMECH(){
     "mechYStatus","mechTStatus",
     pathMECH
   );
-  await ensureCarryOver("mechT_today", pathMECH, $("mechTStatus"));
 }
 
-async function bindELEC(){
+function bindELEC(){
   bindTwoField(
     "ELEC",
     "elecY_today","elecY_tomorrow",
@@ -493,7 +564,6 @@ async function bindELEC(){
     "elecYStatus","elecTStatus",
     pathELEC
   );
-  await ensureCarryOver("elecT_today", pathELEC, $("elecTStatus"));
 }
 
 /* ==========================
@@ -506,6 +576,7 @@ function showView(tab){
 }
 
 async function rebindAll(forTab){
+  bindingGeneration++;
   clearListeners();
   refreshDateUI();
   showView(forTab);
@@ -513,8 +584,8 @@ async function rebindAll(forTab){
   // ✅ 화면은 선택된 탭만 보여주되,
   // ✅ 데이터 바인딩/자동반영은 3개 모두 수행
   bindIBS();
-  await bindMECH();
-  await bindELEC();
+  bindMECH();
+  bindELEC();
 }
 
 /* ==========================
@@ -524,13 +595,21 @@ async function copyTodayPlanToClipboard(){
   const btn = document.getElementById("copyTodayBtn");
   if (!btn) return;
 
-  const mechSnap = await get(ref(db, pathMECH(ISO_TODAY)));
-  const elecSnap = await get(ref(db, pathELEC(ISO_TODAY)));
+  const copyIso = ISO_TODAY;
+  await flushPendingSaves();
+  if (copyIso === ISO_TODAY){
+    await Promise.all([
+      queueCarryOver("mechT_today", pathMECH, $("mechTStatus"), copyIso, bindingGeneration),
+      queueCarryOver("elecT_today", pathELEC, $("elecTStatus"), copyIso, bindingGeneration)
+    ]);
+  }
+  const mechSnap = await get(ref(db, pathMECH(copyIso)));
+  const elecSnap = await get(ref(db, pathELEC(copyIso)));
 
   const mech = htmlToText((mechSnap.val()?.todayWork || "")).trim();
   const elec = htmlToText((elecSnap.val()?.todayWork || "")).trim();
 
-  const todayPretty = prettyK(ISO_TODAY);
+  const todayPretty = prettyK(copyIso);
 
   const lines = [];
   lines.push(`📌 오늘 작업사항 (${todayPretty})`);
@@ -573,13 +652,15 @@ function startMidnightWatcher(){
 
     const nowToday = isoToday();
     if (nowToday !== ISO_TODAY){
+      flushPendingSaves();
+      EDIT_STATE.clear();
       ISO_TODAY = nowToday;
       ISO_YDAY  = isoYesterday();
       if (historyInput) historyInput.value = nowToday;
       updateDateNavState();
       await rebindAll(currentTab);
     } else {
-      $("clockLabel").textContent = new Date().toLocaleString("ko-KR");
+      $("clockLabel").textContent = new Date().toLocaleString("ko-KR", {timeZone:"Asia/Seoul"});
     }
   }, 10_000);
 }
@@ -607,6 +688,10 @@ function updateDateNavState(){
 
 function setHistoryMode(isoSelected){
   // 오늘을 선택하면 다시 자동 날짜 전환 모드로 복귀
+  if (isoSelected !== ISO_TODAY){
+    flushPendingSaves();
+    EDIT_STATE.clear();
+  }
   isHistoryMode = isoSelected !== isoToday();
 
   ISO_TODAY = isoSelected;
