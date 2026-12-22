@@ -338,8 +338,11 @@ function expectedScore(ratingA, ratingB){
   return 1 / (1 + Math.pow(10, (ratingB - ratingA) / 400));
 }
 
-function getK(games){
-  return games < 10 ? 40 : 24;
+// 단식 ELO 개선: 0~3부수 20, 4부수 16, 5부수 이상 12.
+// 기존 초기 10경기 K값(40/24)의 비율은 유지합니다.
+function getK(games, gap){
+  const baseK = gap <= 3 ? 20 : gap === 4 ? 16 : 12;
+  return games < 10 ? baseK * (40 / 24) : baseK;
 }
 
 function getHandicapCompensation(playerLevel, opponentLevel) {
@@ -354,10 +357,14 @@ function getHandicapCompensation(playerLevel, opponentLevel) {
     3: 190,
     4: 250,
     5: 300,
-    6: 340
+    6: 380,
+    7: 420,
+    8: 460,
+    9: 500
   };
 
-  return table[Math.min(gap, 6)];
+  // 9부수 이상의 차이는 500점으로 보정합니다.
+  return table[Math.min(gap, 9)];
 }
 
 function getPlayerLevel(name){
@@ -429,7 +436,8 @@ async function saveEloForSingleMatch(matchId, match){
   const gamesA = Number(a.games || 0);
   const gamesB = Number(b.games || 0);
   const scoreA = match.winnerSide === "A" ? 1 : 0;
-  const k = Math.min(getK(gamesA), getK(gamesB));
+  const gap = Math.abs(Number(levelA) - Number(levelB));
+  const k = Math.min(getK(gamesA, gap), getK(gamesB, gap));
   const changeA = Math.round(k * (scoreA - expectedScore(calcA, calcB)));
   const changeB = -changeA;
   const afterA = beforeA + changeA;
